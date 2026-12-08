@@ -3,6 +3,7 @@ use std::process::Command as ProcessCommand;
 use std::process::Stdio;
 use url::Url;
 use std::fs;
+use serde::{Deserialize, Serialize};
 
 // define Parser
 #[derive(Debug, Parser)]
@@ -70,6 +71,12 @@ enum SetNewInstruction {
     },
 }
 
+/*
+ * -----------------
+ * Commands spawning
+ * -----------------
+ */
+
 fn parse_target(target: &str) -> Result<Url, url::ParseError> {
     let input = if target.contains("://") {
         target.to_owned()
@@ -114,12 +121,78 @@ fn process_command(command: &str, args: &Vec<&str>, outfile_path: String, params
                 .replace("{outfile}", &evaluated_outfile_path[..])
         })
         .collect();
-    let _result = ProcessCommand::new(command)
+    let _result = match ProcessCommand::new(command)
         .args(evaluated_args)
         .stderr(Stdio::null())
         //.stdout(Stdio::null())
-        .spawn()
-        .expect("Command failed");
+        .spawn() {
+            Ok(res) => res,
+            Err(error) => {
+                println!("Error while spawning the command: {error}");
+                return
+            },
+        };
+}
+
+/*
+ * ----------------
+ * Files processing
+ * ----------------
+ */
+
+#[derive(Deserialize)]
+struct FfufFile {
+    results: Vec<FfufResult>,
+}
+
+#[derive(Deserialize, Serialize, Debug)]
+struct FfufResult {
+    input: Input,
+    status: u16,
+    words: u64,
+    lines: u64,
+}
+
+#[derive(Deserialize, Serialize, Debug)]
+struct Input {
+    #[serde(rename = "FUZZ")]
+    fuzz: String,
+}
+
+fn print_border(widths: &[usize]) {
+    print!("+");
+    for width in widths {
+        print!("{}+", "-".repeat(width + 2));
+    }
+    println!();
+}
+
+fn print_row(cells: &[String], widths: &[usize]) {
+    print!("|");
+    for (cell, width) in cells.iter().zip(widths) {
+        print!(" {:<width$} |", cell, width = *width);
+    }
+    println!();
+}
+
+fn markdown_table(results: &[FfufResult]) -> String {
+    let mut md = String::from(
+        "| FUZZ | Status | Words | Lines |\n|---|---:|---:|---:|\n",
+    );
+
+    for result in results {
+        let fuzz = result.input.fuzz
+            .replace('|', "\\|")
+            .replace('\n', " ")
+            .replace('\r', " ");
+
+        md.push_str(&format!(
+            "| {} | {} | {} | {} |\n",
+            fuzz, result.status, result.words, result.lines
+        ));
+    }
+
+    md
 }
 
 fn display_file(file_path: String, params: Parameters){
@@ -131,9 +204,57 @@ fn display_file(file_path: String, params: Parameters){
             return
         }
     };
-    println!("Content of the file:\n{}", file_content);
-    let parsed = json::parse(file_content).unwrap();
-    println!("Here is the contant: {}", parsed.code);
+    let scan_result: Vec<FfufResult> = match serde_json::from_str::<FfufFile>(&file_content) {
+        Ok(file) => file.results,
+        Err(error) => {
+            println!("Error while deserializing the json file: {error}.");
+            return
+        }
+    };
+    let headers = vec![
+        "FUZZ".to_string(),
+        "Status".to_string(),
+        "Words".to_string(),
+        "Lines".to_string(),];
+    let rows: Vec<Vec<String>> = scan_result
+        .iter()
+        .map(|result| {
+            vec![
+                result.input.fuzz.clone(),
+                result.status.to_string(),
+                result.words.to_string(),
+                result.lines.to_string(),
+            ]
+        })
+    .collect();
+    let widths: Vec<usize> = (0..headers.len())
+        .map(|col| {
+            rows.iter()
+                .map(|row| row[col].len())
+                .max()
+                .unwrap_or(0)
+                .max(headers[col].len())
+        })
+        .collect();
+
+    print_border(&widths);
+    print_row(&headers, &widths);
+    print_border(&widths);
+    let rows_iterator = &mut rows.iter();
+    let mut next_row = rows_iterator.next();
+    let mut row = match next_row {
+        Some(row) => row,
+        None => return
+    };
+    let mut row_id = 0;
+    let max_rows = 100;
+    while row_id <= max_rows && next_row != None {
+        print_row(row, &widths);
+        next_row = rows_iterator.next();
+        row = next_row.unwrap();
+        row_id = row_id + 1;
+    }
+    print_border(&widths);
 }
 
 impl Cli {
@@ -158,8 +279,8 @@ impl Cli {
         };
 
         // Variables used for scans
-        let command_scan= "echo";
-        let args_scan_files_dirs = vec!["ffuf","-mc","all","-u","{target}FUZZ","-w","{wordlist}","-o","{outfile}","-of","json"];
+        let command_scan= "ffuf";
+        let args_scan_files_dirs = vec!["-mc","all","-u","{target}FUZZ","-w","{wordlist}","-o","{outfile}","-of","json"];
         let wordlist_scan_files = "/usr/share/wordlists/seclists/Discovery/Web-Content/raft-large-files-lowercase.txt";
 
         // Variables used for display
